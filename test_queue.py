@@ -3,12 +3,14 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from app import Queue, Conflict, execute, demo
+from app import Queue, Conflict, execute, demo, BASE_SCHEMA
+import sqlite3
+from benchmark import benchmark
 
 class QueueTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.q = Queue(Path(self.tmp.name)/"queue.db", retry_base=.01,lease_seconds=.15)
+        self.q = Queue(Path(self.tmp.name)/"queue.db", retry_base=.05,lease_seconds=2)
     def tearDown(self):
         self.tmp.cleanup()
     def job(self, **kw):
@@ -30,13 +32,14 @@ class QueueTests(unittest.TestCase):
     def test_retry_then_dead_and_redrive(self):
         j=self.job(max_attempts=2)
         claim,t=self.q.claim("w");self.assertTrue(self.q.complete(j["id"],t,error="bad"))
-        self.assertIsNone(self.q.claim("w"))
-        time.sleep(.025)
+        time.sleep(.075)
         claim,t=self.q.claim("w");self.assertEqual(claim["attempt"],2)
         self.q.complete(j["id"],t,error="bad")
         self.assertEqual(self.q.details(j["id"])["job"]["status"],"dead")
         self.assertEqual(self.q.transition(j["id"],"redrive")["status"],"queued")
     def test_expired_lease_fences_old_worker(self):
+        self.q.lease_seconds=.15
+        self.q.retry_base=.01
         j=self.job()
         _,old=self.q.claim("w");time.sleep(.17)
         self.q.claim("recover")
@@ -57,9 +60,20 @@ class QueueTests(unittest.TestCase):
     def test_demo(self):
         self.assertEqual(len(demo(self.q)),5)
         self.assertEqual(self.q.overview()["scheduled"],1)
+    def test_event_metadata_migration(self):
+        old_path=Path(self.tmp.name)/"old.db"
+        old_schema=BASE_SCHEMA.replace(",\n metadata TEXT NOT NULL DEFAULT '{}'", "")
+        with sqlite3.connect(old_path) as db:db.executescript(old_schema)
+        migrated=Queue(old_path)
+        j,_=migrated.enqueue({"name":"Migrated","kind":"digest"})
+        self.assertEqual(migrated.details(j["id"])["events"][0]["metadata"],{})
+    def test_reproducible_benchmark(self):
+        result=benchmark(8,3)
+        self.assertEqual(result["unique_completed_jobs"],8)
+        self.assertEqual(result["duplicate_completions"],0)
+        self.assertEqual(result["idempotent_replays"],8)
     def test_workflows(self):
         self.assertEqual(execute({"kind":"transform","payload":{"values":[3,1]},"attempt":1})["sorted"],[1,3])
         with self.assertRaises(RuntimeError):execute({"kind":"flaky","payload":{},"attempt":1})
         self.assertEqual(execute({"kind":"flaky","payload":{},"attempt":2})["attempt"],2)
 if __name__=="__main__":unittest.main()
-

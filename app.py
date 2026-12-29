@@ -1,6 +1,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 import sqlite3
 import threading
@@ -25,7 +26,8 @@ CREATE TABLE IF NOT EXISTS jobs (
 CREATE INDEX IF NOT EXISTS jobs_ready ON jobs(status,available_at,priority,created_at);
 CREATE TABLE IF NOT EXISTS events (
  id INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT NOT NULL REFERENCES jobs(id),
- timestamp REAL NOT NULL, type TEXT NOT NULL, message TEXT NOT NULL
+ timestamp REAL NOT NULL, type TEXT NOT NULL, message TEXT NOT NULL,
+ metadata TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS events_job ON events(job_id,id);
 """
@@ -47,15 +49,23 @@ class Queue:
         with self.connect() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(BASE_SCHEMA)
+            # Upgrade earlier local databases without discarding event history.
+            if "metadata" not in {r["name"] for r in db.execute("PRAGMA table_info(events)")}:
+                db.execute("ALTER TABLE events ADD COLUMN metadata TEXT NOT NULL DEFAULT '{}'")
     def connect(self):
         db = sqlite3.connect(self.path, timeout=10, isolation_level=None,factory=AutoClosingConnection)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         db.execute("PRAGMA busy_timeout=10000")
         return db
-    def _event(self, db, job_id, kind, message, now):
-        db.execute("INSERT INTO events(job_id,timestamp,type,message) VALUES(?,?,?,?)",
-                   (job_id,now,kind,message))
+    def _event(self, db, job_id, kind, message, now, metadata=None):
+        db.execute("INSERT INTO events(job_id,timestamp,type,message,metadata) VALUES(?,?,?,?,?)",
+                   (job_id,now,kind,message,json.dumps(metadata or {},allow_nan=False)))
+    @staticmethod
+    def _event_row(row):
+        event=dict(row)
+        event["metadata"]=json.loads(event["metadata"])
+        return event
     @staticmethod
     def _job(row):
         if row is None:
@@ -76,7 +86,7 @@ class Queue:
         delay, key = spec.get("delay_seconds",0),spec.get("idempotency_key")
         if not isinstance(name,str) or not name.strip() or len(name)>100 or not isinstance(kind,str) or kind not in KINDS:
             raise ValueError("Provide a name (1–100 characters) and valid workflow kind")
-        if not isinstance(payload,dict) or len(json.dumps(payload))>16000:
+        if not isinstance(payload,dict) or len(json.dumps(payload,allow_nan=False))>16000:
             raise ValueError("Payload must be an object up to 16 KB")
         if type(priority) is not int or not 1<=priority<=10 or type(max_attempts) is not int or not 1<=max_attempts<=10:
             raise ValueError("Priority and max_attempts must be integers from 1 to 10")
@@ -85,7 +95,7 @@ class Queue:
         if key is not None and (not isinstance(key,str) or not key or len(key)>128):
             raise ValueError("Idempotency key must be 1–128 characters")
         fingerprint = hashlib.sha256(json.dumps([name,kind,payload,priority,max_attempts,delay],
-                     sort_keys=True,separators=(",",":")).encode()).hexdigest()
+                     sort_keys=True,separators=(",",":"),allow_nan=False).encode()).hexdigest()
         now=time.time()
         job_id=uuid.uuid4().hex
         with self.connect() as db:
@@ -109,12 +119,20 @@ class Queue:
         db.execute("""UPDATE jobs SET status=?,updated_at=?,available_at=?,error=?,
             lease_until=NULL,lease_token=NULL,worker=NULL WHERE id=?""",
             (status,now,now if dead else now+wait,message,row["id"]))
-        self._event(db,row["id"],"dead" if dead else "retry",message if dead else f"{message}; retry in {wait:g}s",now)
+        self._event(db,row["id"],"dead" if dead else "retry",
+                    message if dead else f"{message}; retry in {wait:g}s",now,
+                    {"decision":"dead_letter" if dead else "retry",
+                     "attempt":row["attempt"],"max_attempts":row["max_attempts"],
+                     "attempts_remaining":max(0,row["max_attempts"]-row["attempt"]),
+                     "delay_seconds":0 if dead else wait,
+                     "next_available_at":None if dead else now+wait,
+                     "reason":message,
+                     "policy":"attempt budget exhausted" if dead else "capped exponential backoff"})
     def claim(self,worker):
         now=time.time()
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            for row in db.execute("SELECT * FROM jobs WHERE status='running' AND lease_until<=?",(now,)):
+            for row in db.execute("SELECT * FROM jobs WHERE status='running' AND lease_until<=?",(now,)).fetchall():
                 self._fail(db,row,"Worker lease expired",now)
             row=db.execute("""SELECT * FROM jobs WHERE status='queued' AND available_at<=?
                 ORDER BY priority DESC,available_at,created_at LIMIT 1""",(now,)).fetchone()
@@ -154,7 +172,10 @@ class Queue:
             elif action=="redrive" and row["status"]=="dead":
                 db.execute("""UPDATE jobs SET status='queued',attempt=0,available_at=?,updated_at=?,
                       error=NULL,result=NULL WHERE id=?""",(now,now,job_id))
-                self._event(db,job_id,"redrive","Operator returned dead letter to queue",now)
+                self._event(db,job_id,"redrive","Operator returned dead letter to queue",now,
+                            {"decision":"operator_redrive","previous_attempts":row["attempt"],
+                             "max_attempts":row["max_attempts"],"job_id":job_id,
+                             "reason":"manual replay retains original job identity and history"})
             else:raise Conflict("Action not permitted for current status")
             return self._job(db.execute("SELECT * FROM jobs WHERE id=?",(job_id,)).fetchone())
     def list_jobs(self,status=None,limit=100):
@@ -167,14 +188,17 @@ class Queue:
         with self.connect() as db:
             row=db.execute("SELECT * FROM jobs WHERE id=?",(job_id,)).fetchone()
             if row is None:raise KeyError("Job not found")
-            return {"job":self._job(row),"events":[dict(r) for r in db.execute(
-                "SELECT * FROM events WHERE job_id=? ORDER BY id",(job_id,))]}
+            events=[self._event_row(r) for r in db.execute(
+                "SELECT * FROM events WHERE job_id=? ORDER BY id",(job_id,))]
+            decisions=[e for e in events if e["type"] in ("retry","dead","redrive")]
+            return {"job":self._job(row),"events":events,"retry_decisions":decisions,
+                    "redrive_count":sum(e["type"]=="redrive" for e in events)}
     def overview(self):
         with self.connect() as db:
             counts={key:0 for key in STATES}
             for row in db.execute("SELECT status,count(*) n FROM jobs GROUP BY status"):
                 counts[row["status"]]=row["n"]
-            events=[dict(r) for r in db.execute("""SELECT e.*,j.name FROM events e
+            events=[self._event_row(r) for r in db.execute("""SELECT e.*,j.name FROM events e
                   JOIN jobs j ON j.id=e.job_id ORDER BY e.id DESC LIMIT 35""")]
             latency=db.execute("SELECT avg(updated_at-created_at) FROM jobs WHERE status='succeeded'").fetchone()[0]
             retries=db.execute("SELECT count(*) FROM events WHERE type='retry'").fetchone()[0]
@@ -190,9 +214,11 @@ def execute(job):
         return {"sha256":hashlib.sha256(text.encode()).hexdigest(),"characters":len(text)}
     if job["kind"]=="transform":
         values=payload.get("values",[5,2,9,3])
-        if not isinstance(values,list) or len(values)>1000 or any(type(x) not in (int,float) for x in values):
+        if not isinstance(values,list) or len(values)>1000 or any(type(x) not in (int,float) or (type(x) is float and not math.isfinite(x)) for x in values):
             raise ValueError("values must be a numeric array")
-        return {"count":len(values),"sum":sum(values),"sorted":sorted(values)}
+        total=sum(values)
+        if type(total) is float and not math.isfinite(total):raise ValueError("Numeric sum is outside finite range")
+        return {"count":len(values),"sum":total,"sorted":sorted(values)}
     if job["kind"]=="flaky":
         if job["attempt"]<2:raise RuntimeError("Simulated transient upstream failure")
         return {"message":"Transient error recovered","attempt":job["attempt"]}
@@ -251,7 +277,7 @@ def handler(queue,worker_count):
                     data=queue.overview();data["workers"]=worker_count
                     return self._send(200,data)
                 if u.path=="/api/jobs":return self._send(200,queue.list_jobs(parse_qs(u.query).get("status",[None])[0]))
-                if u.path.startswith("/api/jobs/"):return self._send(200,queue.details(u.path.split("/")[-1]))
+                if u.path.startswith("/api/jobs/") and len(u.path.split("/"))==4:return self._send(200,queue.details(u.path.split("/")[-1]))
                 if u.path=="/api/health":return self._send(200,{"status":"ok","workers":worker_count})
                 return self._send(404,{"error":"Not found"})
             except (KeyError,ValueError) as e:self._send(404 if isinstance(e,KeyError) else 400,{"error":str(e)})
@@ -270,7 +296,7 @@ def handler(queue,worker_count):
                 return self._send(404,{"error":"Not found"})
             except Conflict as e:self._send(409,{"error":str(e)})
             except KeyError as e:self._send(404,{"error":str(e)})
-            except (ValueError,TypeError) as e:self._send(400,{"error":str(e)})
+            except (ValueError,TypeError,RecursionError) as e:self._send(400,{"error":str(e)})
     return Handler
 
 def main():
@@ -290,4 +316,3 @@ def main():
         server.server_close();stop.set()
         for t in threads:t.join(timeout=2)
 if __name__=="__main__":main()
-

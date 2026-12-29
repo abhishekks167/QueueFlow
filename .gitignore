@@ -1,4 +1,13 @@
 __pycache__/
+*.py[cod]
 *.db
 *.db-*
+*.sqlite
+*.sqlite-*
 .venv/
+.env
+.env.*
+node_modules/
+coverage/
+.vercel/
+.DS_Store

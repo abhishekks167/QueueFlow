@@ -18,4 +18,4 @@ The `vercel-demo/` folder is a separate browser-only simulator, explicitly label
 GET /api/overview, /api/jobs, /api/jobs/{id}, /api/health; POST JSON to /api/jobs, /api/demo, /api/jobs/{id}/cancel or /api/jobs/{id}/redrive.
 
 ## Verification
-Nine automated tests passed for queue logic including concurrent claim, lease recovery, stale completion fencing, idempotency, priority/scheduling, dead-letter/redrive, persistence, cancel, validation, and demo workflows. HTTP/browser end-to-end verification remains pending.
+Nine automated tests passed for queue logic including concurrent claim, lease recovery, stale completion fencing, idempotency, priority/scheduling, dead-letter/redrive, persistence, cancel, validation, and demo workflows. An end-to-end HTTP run confirmed enqueue (201), repeat idempotent request (200), actual transformed result, transient retry and recovery, dead letter, and all six job IDs persisted across a backend restart. Browser GUI verification remains pending because the local Chromium renderer was unavailable.

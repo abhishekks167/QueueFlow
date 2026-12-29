@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from app import Queue, Conflict, execute, demo, BASE_SCHEMA
 import sqlite3
+from contextlib import closing
 from benchmark import benchmark
 
 class QueueTests(unittest.TestCase):
@@ -63,7 +64,8 @@ class QueueTests(unittest.TestCase):
     def test_event_metadata_migration(self):
         old_path=Path(self.tmp.name)/"old.db"
         old_schema=BASE_SCHEMA.replace(",\n metadata TEXT NOT NULL DEFAULT '{}'", "")
-        with sqlite3.connect(old_path) as db:db.executescript(old_schema)
+        with closing(sqlite3.connect(old_path)) as db:
+            db.executescript(old_schema)
         migrated=Queue(old_path)
         j,_=migrated.enqueue({"name":"Migrated","kind":"digest"})
         self.assertEqual(migrated.details(j["id"])["events"][0]["metadata"],{})
